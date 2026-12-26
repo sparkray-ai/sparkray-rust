@@ -1,0 +1,25 @@
+[package]
+name = "sparkray"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+description = "Official Rust SDK for the SparkRay unified multimodal AI API (chat, image, video, audio, and free USD quotes)."
+homepage = "https://sparkray.ai"
+documentation = "https://sparkray.ai/docs"
+repository = "https://github.com/sparkray-ai/sparkray-rust"
+readme = "README.md"
+keywords = ["ai", "api", "sparkray", "multimodal", "openai"]
+categories = ["api-bindings", "asynchronous", "multimedia"]
+exclude = [".github/*"]
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["time"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
