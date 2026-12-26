@@ -369,7 +369,7 @@ fn parse_api_error(status: u16, request_id: Option<String>, text: &str) -> Spark
             .get("request_id")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .or(request_id);
+            .or_else(|| request_id.clone());
         if let Some(err) = value.get("error").and_then(Value::as_object) {
             let message = err
                 .get("message")
