@@ -21,7 +21,11 @@ type HandlerFn = Arc<dyn Fn(&RecordedRequest) -> (u16, String) + Send + Sync>;
 
 async fn spawn_mock_server(
     handler: HandlerFn,
-) -> (String, Arc<Mutex<Vec<RecordedRequest>>>, tokio::task::JoinHandle<()>) {
+) -> (
+    String,
+    Arc<Mutex<Vec<RecordedRequest>>>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
     let addr = listener.local_addr().expect("local addr");
     let recorded = Arc::new(Mutex::new(Vec::new()));
@@ -181,7 +185,10 @@ async fn list_models_and_chat_completions_work_against_mock_server() {
             })
             .to_string(),
         ),
-        _ => (404, json!({ "error": { "message": "not found" } }).to_string()),
+        _ => (
+            404,
+            json!({ "error": { "message": "not found" } }).to_string(),
+        ),
     });
 
     let (base_url, _recorded, server) = spawn_mock_server(handler).await;
@@ -201,7 +208,10 @@ async fn list_models_and_chat_completions_work_against_mock_server() {
         ))
         .await
         .expect("chat");
-    assert_eq!(chat.choices[0].message.content, json!("Hello from SparkRay"));
+    assert_eq!(
+        chat.choices[0].message.content,
+        json!("Hello from SparkRay")
+    );
     server.abort();
 }
 
@@ -262,7 +272,10 @@ async fn guarded_task_quotes_enforces_cap_creates_and_polls_through_review_pendi
                 )
             }
         }
-        _ => (404, json!({ "error": { "message": "not found" } }).to_string()),
+        _ => (
+            404,
+            json!({ "error": { "message": "not found" } }).to_string(),
+        ),
     });
 
     let (base_url, recorded, server) = spawn_mock_server(handler).await;
@@ -354,5 +367,162 @@ async fn surfaces_409_price_changed_cleanly() {
         }
         other => panic!("unexpected error: {other:?}"),
     }
+    server.abort();
+}
+
+#[test]
+fn diagnostics_omit_the_key_and_rejected_url() {
+    let marker = "private-test-marker";
+    let builder = SparkRayClient::builder(marker).base_url(format!("invalid {marker}"));
+    assert!(!format!("{builder:?}").contains(marker));
+    let err = builder.build().unwrap_err();
+    assert!(!err.to_string().contains(marker));
+    let client = SparkRayClient::new(marker).unwrap();
+    assert!(!format!("{client:?}").contains(marker));
+}
+
+#[tokio::test]
+async fn task_id_is_one_segment_under_the_base_path() {
+    let (url, requests, server) = spawn_mock_server(Arc::new(|_| {
+        (200, json!({"taskId":"id", "state":"queued"}).to_string())
+    }))
+    .await;
+    let client = SparkRayClient::builder("test")
+        .base_url(format!("{url}/proxy/api/v1///"))
+        .build()
+        .unwrap();
+    client.get_task("  a/b +%?#中  ").await.unwrap();
+    for id in ["", " . ", ".."] {
+        assert!(matches!(
+            client.get_task(id).await,
+            Err(SparkRayError::InvalidConfig(_))
+        ));
+    }
+    let calls = requests.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].path,
+        "/proxy/v1/tasks/a%2Fb%20%2B%25%3F%23%E4%B8%AD"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn structured_rejection_keeps_context_without_echoing_authorization() {
+    let (url, _, server) = spawn_mock_server(Arc::new(|req| {
+        let message = format!("invalid {}", req.headers["authorization"]);
+        (
+            401,
+            json!({"error":{"code":"denied", "message":message}, "request_id":"body-id"})
+                .to_string(),
+        )
+    }))
+    .await;
+    let client = SparkRayClient::builder("private-test-marker")
+        .base_url(url)
+        .build()
+        .unwrap();
+    let err = client.list_models().await.unwrap_err();
+    assert!(!err.to_string().contains("private-test-marker"));
+    assert!(!format!("{err:?}").contains("private-test-marker"));
+    assert!(matches!(err, SparkRayError::Api {
+        status: 401, code: Some(code), request_id: Some(id), ..
+    } if code == "denied" && id == "body-id"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn ambiguous_create_is_not_replayed_and_uses_the_callers_key() {
+    let (url, requests, server) =
+        spawn_mock_server(Arc::new(|_| (503, "<html>gateway details</html>".into()))).await;
+    let client = SparkRayClient::builder("test")
+        .base_url(url)
+        .build()
+        .unwrap();
+    let body = sparkray::CreateTaskRequest {
+        model: "m".into(),
+        input: json!({}),
+        expected_cost: Some("0.05".into()),
+        webhook_url: None,
+    };
+    let err = client
+        .create_task(&body, Some("  retain-this  "))
+        .await
+        .unwrap_err();
+    assert!(!err.to_string().contains("gateway details"));
+    assert!(matches!(err, SparkRayError::Api {
+        status: 503, request_id: Some(id), ..
+    } if id == "req-mock-1"));
+    let calls = requests.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].headers["idempotency-key"], "retain-this");
+    server.abort();
+}
+
+#[tokio::test]
+async fn failed_quote_envelope_stops_before_paid_submission() {
+    let (url, requests, server) = spawn_mock_server(Arc::new(|_| {
+        (200, json!({"code":429,"msg":"rate limited"}).to_string())
+    }))
+    .await;
+    let client = SparkRayClient::builder("test")
+        .base_url(url)
+        .build()
+        .unwrap();
+    let err = client
+        .create_guarded_task("m", json!({}), Some("0.10"), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SparkRayError::Api { status: 429, .. }));
+    let calls = requests.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].path, "/api/v1/jobs/quote");
+    server.abort();
+}
+
+#[tokio::test]
+async fn wait_deadline_bounds_the_in_flight_poll() {
+    // The socket listens without ever sending a response.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = SparkRayClient::builder("test")
+        .base_url(format!("http://{}", listener.local_addr().unwrap()))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let poll = client.wait_for_task(
+        "resume-me",
+        WaitOptions {
+            timeout: Duration::from_millis(50),
+            ..Default::default()
+        },
+    );
+    let err = tokio::time::timeout(Duration::from_secs(2), poll)
+        .await
+        .expect("poll exceeded the wait deadline")
+        .unwrap_err();
+    assert!(matches!(err, SparkRayError::WaitTimeout { task_id } if task_id == "resume-me"));
+}
+
+#[tokio::test]
+async fn canceled_task_stops_polling_without_exposing_the_key() {
+    let (url, requests, server) = spawn_mock_server(Arc::new(|_| {
+        (
+            200,
+            json!({"taskId":"t", "state":"canceled", "errorMessage":"canceled private-test-marker"})
+                .to_string(),
+        )
+    }))
+    .await;
+    let client = SparkRayClient::builder("private-test-marker")
+        .base_url(url)
+        .build()
+        .unwrap();
+    let err = client
+        .wait_for_task("t", WaitOptions::default())
+        .await
+        .unwrap_err();
+    assert!(!err.to_string().contains("private-test-marker"));
+    assert!(matches!(err, SparkRayError::TaskFailed { state, .. } if state == "canceled"));
+    assert_eq!(requests.lock().unwrap().len(), 1);
     server.abort();
 }

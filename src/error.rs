@@ -57,8 +57,10 @@ pub enum SparkRayError {
         message: String,
     },
 
-    /// Local wait timeout elapsed before the task reached a terminal state.
-    #[error("timed out waiting for SparkRay task {task_id}; resume polling instead of resubmitting")]
+    /// The wait deadline elapsed, including time spent on in-flight polls.
+    #[error(
+        "timed out waiting for SparkRay task {task_id}; resume polling instead of resubmitting"
+    )]
     WaitTimeout {
         /// Task identifier to continue polling.
         task_id: String,

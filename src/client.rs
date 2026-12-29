@@ -6,22 +6,33 @@ use crate::types::{
     ChatCompletionRequest, ChatCompletionResponse, CreateTaskRequest, CreatedTask, GuardedTask,
     ModelListResponse, QuoteTaskRequest, TaskQuote, TaskRecord, TaskState, WaitOptions,
 };
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
+use std::fmt;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// Default SparkRay public API origin.
 pub const DEFAULT_BASE_URL: &str = "https://api.sparkray.ai";
 
+// RFC 3986 unreserved characters are the only ones that need no escaping.
+const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const USER_AGENT_VALUE: &str = concat!("sparkray-rust/", env!("CARGO_PKG_VERSION"));
 
 fn is_loopback_or_internal(host: &str) -> bool {
-    let lower = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    let lower = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
     lower == "localhost"
         || lower == "::1"
         || lower.starts_with("127.")
@@ -31,7 +42,7 @@ fn is_loopback_or_internal(host: &str) -> bool {
 fn normalize_base_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|_| SparkRayError::InvalidConfig(format!("invalid base_url: {trimmed}")))?;
+        .map_err(|_| SparkRayError::InvalidConfig("invalid base_url".to_string()))?;
 
     let scheme = parsed.scheme();
     let host = parsed.host_str().unwrap_or_default();
@@ -60,11 +71,20 @@ fn normalize_base_url(raw: &str) -> Result<String> {
 }
 
 /// Builder for [`SparkRayClient`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SparkRayClientBuilder {
     api_key: String,
     base_url: String,
     timeout: Duration,
+}
+
+impl fmt::Debug for SparkRayClientBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Neither the key nor the unvalidated URL belongs in a log.
+        f.debug_struct("SparkRayClientBuilder")
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SparkRayClientBuilder {
@@ -99,11 +119,17 @@ impl SparkRayClientBuilder {
 }
 
 /// Official async client for the SparkRay unified multimodal AI API.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SparkRayClient {
     api_key: String,
     base_url: String,
     http: reqwest::Client,
+}
+
+impl fmt::Debug for SparkRayClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SparkRayClient").finish_non_exhaustive()
+    }
 }
 
 impl SparkRayClient {
@@ -198,12 +224,12 @@ impl SparkRayClient {
     /// Read a task's current status and outputs (`GET /v1/tasks/{task_id}`).
     pub async fn get_task(&self, task_id: &str) -> Result<TaskRecord> {
         let trimmed = task_id.trim();
-        if trimmed.is_empty() {
+        if matches!(trimmed, "" | "." | "..") {
             return Err(SparkRayError::InvalidConfig(
-                "task_id must not be empty".to_string(),
+                "task_id must be a non-empty path segment".to_string(),
             ));
         }
-        let path = format!("/v1/tasks/{trimmed}");
+        let path = format!("/v1/tasks/{}", utf8_percent_encode(trimmed, SEGMENT));
         self.send_unified::<(), TaskRecord>(Method::GET, &path, None, None)
             .await
     }
@@ -212,24 +238,24 @@ impl SparkRayClient {
     ///
     /// A non-terminal task with `errorCode: "review_pending"` keeps polling cleanly.
     /// Returns [`SparkRayError::TaskFailed`] for `failed`, `expired`, or `canceled`.
-    pub async fn wait_for_task(
-        &self,
-        task_id: &str,
-        options: WaitOptions,
-    ) -> Result<TaskRecord> {
+    pub async fn wait_for_task(&self, task_id: &str, options: WaitOptions) -> Result<TaskRecord> {
         let started = Instant::now();
+        let timed_out = || SparkRayError::WaitTimeout {
+            task_id: task_id.to_string(),
+        };
         let initial_ms = options.poll_interval.as_millis().max(100) as u64;
         let max_interval_ms: u64 = 20_000;
         let mut attempt: u32 = 0;
 
         loop {
-            if started.elapsed() >= options.timeout {
-                return Err(SparkRayError::WaitTimeout {
-                    task_id: task_id.to_string(),
-                });
+            let remaining = options.timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(timed_out());
             }
 
-            let task = self.get_task(task_id).await?;
+            let task = tokio::time::timeout(remaining, self.get_task(task_id))
+                .await
+                .map_err(|_| timed_out())??;
             if task.state.is_terminal() {
                 if task.state != TaskState::Succeeded {
                     let message = task
@@ -238,9 +264,9 @@ impl SparkRayClient {
                         .or_else(|| task.error_code.clone())
                         .unwrap_or_else(|| format!("task ended in state {}", task.state.as_str()));
                     return Err(SparkRayError::TaskFailed {
-                        task_id: task.task_id,
+                        task_id: self.redact(&task.task_id),
                         state: task.state.as_str().to_string(),
-                        message,
+                        message: self.redact(&message),
                     });
                 }
                 return Ok(task);
@@ -248,9 +274,7 @@ impl SparkRayClient {
 
             let remaining = options.timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
-                return Err(SparkRayError::WaitTimeout {
-                    task_id: task_id.to_string(),
-                });
+                return Err(timed_out());
             }
 
             let factor = 1.5_f64.powi(attempt.min(10) as i32);
@@ -261,20 +285,29 @@ impl SparkRayClient {
         }
     }
 
+    fn redact(&self, value: &str) -> String {
+        value.replace(&self.api_key, "[redacted]")
+    }
+
     fn base_headers(&self, idempotency_key: Option<&str>) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         headers.insert(USER_AGENT, HeaderValue::from_static(USER_AGENT_VALUE));
-        let auth = HeaderValue::from_str(&format!("Bearer {}", self.api_key)).map_err(|_| {
-            SparkRayError::InvalidConfig("api_key contains invalid header characters".to_string())
-        })?;
+        let mut auth =
+            HeaderValue::from_str(&format!("Bearer {}", self.api_key)).map_err(|_| {
+                SparkRayError::InvalidConfig(
+                    "api_key contains invalid header characters".to_string(),
+                )
+            })?;
+        auth.set_sensitive(true);
         headers.insert(AUTHORIZATION, auth);
         if let Some(key) = idempotency_key {
-            let value = HeaderValue::from_str(key).map_err(|_| {
+            let mut value = HeaderValue::from_str(key).map_err(|_| {
                 SparkRayError::InvalidConfig(
                     "idempotency_key contains invalid header characters".to_string(),
                 )
             })?;
+            value.set_sensitive(true);
             headers.insert("Idempotency-Key", value);
         }
         Ok(headers)
@@ -293,7 +326,7 @@ impl SparkRayClient {
     {
         let (status, request_id, text) = self.send_raw(method, path, body, idempotency_key).await?;
         if !(200..300).contains(&status) {
-            return Err(parse_api_error(status, request_id, &text));
+            return Err(self.parse_api_error(status, request_id, &text));
         }
         Ok(serde_json::from_str(&text)?)
     }
@@ -305,7 +338,7 @@ impl SparkRayClient {
     {
         let (status, request_id, text) = self.send_raw(method, path, body, None).await?;
         if !(200..300).contains(&status) {
-            return Err(parse_api_error(status, request_id, &text));
+            return Err(self.parse_api_error(status, request_id, &text));
         }
         let envelope: Value = serde_json::from_str(&text)?;
         let code = envelope.get("code").and_then(Value::as_u64).unwrap_or(0);
@@ -313,23 +346,23 @@ impl SparkRayClient {
             let msg = envelope
                 .get("msg")
                 .and_then(Value::as_str)
-                .unwrap_or("job API request failed")
-                .to_string();
+                .unwrap_or("job API request failed");
             return Err(SparkRayError::Api {
                 status: u16::try_from(code).unwrap_or(status),
                 code: Some(code.to_string()),
-                message: msg,
+                message: self.redact(msg),
                 request_id,
             });
         }
-        let data = envelope.get("data").cloned().ok_or_else(|| {
-            SparkRayError::Api {
+        let data = envelope
+            .get("data")
+            .cloned()
+            .ok_or_else(|| SparkRayError::Api {
                 status,
                 code: None,
                 message: "successful job API response omitted data field".to_string(),
                 request_id,
-            }
-        })?;
+            })?;
         Ok(serde_json::from_value(data)?)
     }
 
@@ -357,52 +390,46 @@ impl SparkRayClient {
             .get("x-sparkray-request-id")
             .or_else(|| response.headers().get("x-request-id"))
             .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+            .map(|id| self.redact(id));
         let text = response.text().await?;
         Ok((status, request_id, text))
     }
-}
 
-fn parse_api_error(status: u16, request_id: Option<String>, text: &str) -> SparkRayError {
-    if let Ok(value) = serde_json::from_str::<Value>(text) {
-        let req_id = value
-            .get("request_id")
+    fn parse_api_error(
+        &self,
+        status: u16,
+        request_id: Option<String>,
+        text: &str,
+    ) -> SparkRayError {
+        // A proxy may return HTML or echo request headers. Only surface API fields.
+        let body = serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
+        let error = body.get("error").filter(|v| v.is_object());
+        let message = error
+            .and_then(|err| err.get("message"))
+            .or_else(|| body.get("msg"))
+            .or_else(|| body.get("message"))
             .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| request_id.clone());
-        if let Some(err) = value.get("error").and_then(Value::as_object) {
-            let message = err
-                .get("message")
+            .filter(|msg| !msg.trim().is_empty())
+            .map(|msg| self.redact(msg))
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        let code = error
+            .unwrap_or(&body)
+            .get("code")
+            .and_then(|code| match code {
+                Value::String(s) => Some(self.redact(s)),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            });
+        SparkRayError::Api {
+            status,
+            code,
+            message,
+            request_id: body
+                .get("request_id")
                 .and_then(Value::as_str)
-                .unwrap_or("SparkRay API request failed")
-                .to_string();
-            let code = err.get("code").and_then(Value::as_str).map(str::to_string);
-            return SparkRayError::Api {
-                status,
-                code,
-                message,
-                request_id: req_id,
-            };
+                .map(|id| self.redact(id))
+                .or(request_id),
         }
-        if let Some(msg) = value.get("msg").and_then(Value::as_str) {
-            let code = value.get("code").map(Value::to_string);
-            return SparkRayError::Api {
-                status,
-                code,
-                message: msg.to_string(),
-                request_id: req_id,
-            };
-        }
-    }
-    SparkRayError::Api {
-        status,
-        code: None,
-        message: if text.trim().is_empty() {
-            format!("HTTP {status}")
-        } else {
-            text.trim().chars().take(200).collect()
-        },
-        request_id,
     }
 }
 
