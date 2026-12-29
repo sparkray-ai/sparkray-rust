@@ -8,3 +8,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # reqwest 0.13 needs Rust 1.85 and a different TLS feature. Keep patch
+    # and security updates enabled while the SDK targets Rust 1.75.
+    ignore:
+      - dependency-name: "reqwest"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]

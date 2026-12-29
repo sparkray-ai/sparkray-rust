@@ -11,6 +11,10 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
+CI tests stable Rust and Rust 1.75. For Rust 1.75, use a compatible lockfile.
+CI resolves it with current Cargo and `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback`
+before running the tests on 1.75.
+
 ## Quickstart
 
 ```rust
